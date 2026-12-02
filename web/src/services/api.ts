@@ -177,7 +177,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ to, signal, callId }),
     }),
-  getWebRtcSignals: () => req<{ signals: Array<{ from: string; signal: any; callId: string }> }>('/api/webrtc/signals'),
+  getWebRtcSignals: (after?: number) =>
+    req<{ signals: Array<{ seq?: number; from: string; signal: any; callId: string }>; cursor?: number }>(
+      `/api/webrtc/signals${after !== undefined && after > 0 ? `?after=${after}` : ''}`,
+    ),
   getWebRtcConfig: () => req<{ iceServers: RTCIceServer[]; turnConfigured: boolean }>('/api/webrtc/config'),
   uploadFile: (file: { name: string; type: string; size: number; data: string }) =>
     req<{ url: string; name: string; type: string; size: number; isImage: boolean }>('/api/upload', {

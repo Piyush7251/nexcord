@@ -543,10 +543,21 @@ class ApiService {
         'callId': callId,
       });
 
-  Future<List<Map<String, dynamic>>> getWebRtcSignals() async {
-    final j = await _req('GET', '/api/webrtc/signals');
-    return ((j['signals'] as List?) ?? [])
+  Future<List<Map<String, dynamic>>> getWebRtcSignals({int? after}) async {
+    final res = await pollWebRtcSignals(after: after ?? 0);
+    return res.signals;
+  }
+
+  Future<({List<Map<String, dynamic>> signals, int cursor})> pollWebRtcSignals({int after = 0}) async {
+    final path = after > 0 ? '/api/webrtc/signals?after=$after' : '/api/webrtc/signals';
+    final j = await _req('GET', path);
+    final signals = ((j['signals'] as List?) ?? [])
         .map((e) => Map<String, dynamic>.from(e as Map))
         .toList();
+    final rawCursor = j['cursor'];
+    final cursor = rawCursor is int
+        ? rawCursor
+        : (rawCursor != null ? (int.tryParse(rawCursor.toString()) ?? after) : after);
+    return (signals: signals, cursor: cursor);
   }
 }

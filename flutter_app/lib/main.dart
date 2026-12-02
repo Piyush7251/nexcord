@@ -182,6 +182,7 @@ class _NexcordHomeState extends State<NexcordHome> {
   bool _directCallStageOpen = false;
   String? _activeDirectMediaCallId;
   Timer? _ringTimer;
+  Timer? _ringSyncTimer;
   Timer? _callElapsedTimer;
   bool _micMuted = false;
   bool _deafened = false;
@@ -338,6 +339,20 @@ class _NexcordHomeState extends State<NexcordHome> {
       final meId = _me?.id ?? '';
       if (meId.isNotEmpty) {
         MediaStreamService.instance.configure(api: _api, currentUserId: meId);
+
+        // Fast 600ms sync while any 1:1 call is ringing so acceptance connects near-instantly
+        if (nextDirect != null && nextDirect.status == 'ringing') {
+          _ringSyncTimer ??= Timer.periodic(const Duration(milliseconds: 600), (t) {
+            if (!mounted) {
+              t.cancel();
+              return;
+            }
+            _syncNow(silent: true);
+          });
+        } else {
+          _ringSyncTimer?.cancel();
+          _ringSyncTimer = null;
+        }
 
         // Ringtone / haptic feedback for incoming direct call
         if (nextDirect != null && nextDirect.status == 'ringing' && nextDirect.calleeId == meId) {
@@ -583,8 +598,13 @@ class _NexcordHomeState extends State<NexcordHome> {
       final callId = res.callId;
       final others = res.participants.where((id) => id != _me!.id).toList();
 
-      // Start or join the NCCallEngine call for this voice channel
-      if (_callSdkReady && _callEngine != null) {
+      // Use MediaStreamService exclusively for vc_* mesh voice channels so a second native VoIP engine
+      // never blocks join with cloud timeouts or steals Android/iOS microphone audio focus.
+      if (_callSdkReady &&
+          _callEngine != null &&
+          !callId.startsWith('vc_') &&
+          !callId.startsWith('dc_') &&
+          !callId.startsWith('nccall_')) {
         try {
           if (others.isNotEmpty) {
             await _callEngine!.joinCall(
@@ -605,7 +625,7 @@ class _NexcordHomeState extends State<NexcordHome> {
           _sdk.logVoiceAction('NCCall.joinCall.warn', e.toString());
         }
       } else {
-        _sdk.logVoiceAction('NCCall.joinVoice', 'callId=$callId channel=${ch.name} (call SDK not ready)');
+        _sdk.logVoiceAction('NCCall.joinVoice', 'callId=$callId channel=${ch.name}');
       }
 
       setState(() {
@@ -634,6 +654,8 @@ class _NexcordHomeState extends State<NexcordHome> {
     _pollTimer?.cancel();
     _ringTimer?.cancel();
     _ringTimer = null;
+    _ringSyncTimer?.cancel();
+    _ringSyncTimer = null;
     _callElapsedTimer?.cancel();
     _callElapsedTimer = null;
     if (_directCall != null) {
@@ -659,7 +681,12 @@ class _NexcordHomeState extends State<NexcordHome> {
   }
 
   Future<void> _leaveVoiceChannel() async {
-    if (_voiceCallId != null && _callSdkReady && _callEngine != null) {
+    if (_voiceCallId != null &&
+        _callSdkReady &&
+        _callEngine != null &&
+        !_voiceCallId!.startsWith('vc_') &&
+        !_voiceCallId!.startsWith('dc_') &&
+        !_voiceCallId!.startsWith('nccall_')) {
       try {
         await _callEngine!.endCall(call_nc.EndCallParams(callId: _voiceCallId!));
         _sdk.logVoiceAction('NCCall.endCall', 'callId=$_voiceCallId');
@@ -743,19 +770,31 @@ class _NexcordHomeState extends State<NexcordHome> {
       if (_voiceServerId != null) {
         await _leaveVoiceChannel();
       }
+      // Pre-warm audio/video capture, ICE config, and signal polling concurrently with call creation
+      final prewarmFuture = MediaStreamService.instance.prewarmForCall(video: video);
       final dc = await _api.startDirectCall(
         targetUserId: targetUserId,
         phone: phone,
         mediaType: video ? 'video' : 'audio',
         contactName: contactName,
       );
+      await prewarmFuture.catchError((_) {});
+      await MediaStreamService.instance.prewarmForCall(callId: dc.callId, video: video).catchError((_) {});
       if (!mounted) return;
+      _ringSyncTimer?.cancel();
+      _ringSyncTimer = Timer.periodic(const Duration(milliseconds: 600), (t) {
+        if (!mounted) {
+          t.cancel();
+          return;
+        }
+        _syncNow(silent: true);
+      });
       setState(() {
         _directCall = dc;
         _directCallStageOpen = false;
         _micMuted = false;
         _deafened = false;
-        _cameraOn = video;
+        _cameraOn = MediaStreamService.instance.isCameraActive || video;
         if (dc.callee != null) {
           _users = Map<String, NexcordUser>.from(_users)..[dc.callee!.id] = dc.callee!;
         }
@@ -781,6 +820,8 @@ class _NexcordHomeState extends State<NexcordHome> {
 
     _ringTimer?.cancel();
     _ringTimer = null;
+    _ringSyncTimer?.cancel();
+    _ringSyncTimer = null;
 
     try {
       if (_voiceServerId != null) {
@@ -830,6 +871,8 @@ class _NexcordHomeState extends State<NexcordHome> {
     final dc = _directCall;
     _ringTimer?.cancel();
     _ringTimer = null;
+    _ringSyncTimer?.cancel();
+    _ringSyncTimer = null;
     _callElapsedTimer?.cancel();
     _callElapsedTimer = null;
     _activeDirectMediaCallId = null;

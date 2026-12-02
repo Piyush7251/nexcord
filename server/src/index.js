@@ -508,30 +508,18 @@ app.get('/api/webrtc/config', auth, (req, res) => {
   const turnUsername = String(settings.customTurnUsername || process.env.WEBRTC_TURN_USERNAME || '').trim();
   const turnCredential = String(settings.customTurnCredential || process.env.WEBRTC_TURN_CREDENTIAL || '').trim();
   const iceServers = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:5349',
-        'turns:openrelay.metered.ca:5349?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
+    { urls: 'stun:stun.l.google.com:19302' },
   ];
-  if (turnUrl && turnUsername && turnCredential) {
-    iceServers.push({ urls: turnUrl.split(',').map((url) => url.trim()).filter(Boolean), username: turnUsername, credential: turnCredential });
+  const hasTurn = Boolean(turnUrl && turnUsername && turnCredential);
+  if (hasTurn) {
+    iceServers.push({
+      urls: turnUrl.split(',').map((url) => url.trim()).filter(Boolean),
+      username: turnUsername,
+      credential: turnCredential,
+    });
   }
-  res.json({ iceServers, turnConfigured: true });
+  res.json({ iceServers, turnConfigured: hasTurn });
 });
 
 app.post('/api/config/credentials', wrap(async (req, res) => {
@@ -1833,36 +1821,91 @@ app.get('/api/calls/active', auth, (req, res) => {
 });
 
 // ---------------------------------------------------------------- WebRTC signaling for real Voice & Video calls
-const pendingWebRtcSignals = new Map(); // toUserId -> [{ from, fromUser, signal, callId, timestamp }]
+let webRtcSignalSeq = 0;
+const WEBRTC_SIGNAL_TTL_MS = 30 * 1000;
+const WEBRTC_SIGNAL_MAX_PER_USER = 250;
+const pendingWebRtcSignals = new Map(); // toUserId -> [{ seq, from, fromUser, signal, callId, timestamp }]
+const webRtcTokenCursor = new Map(); // cursorKey -> { seq, updatedAt }
+
+function pruneWebRtcSignals(uid, now = Date.now()) {
+  const existing = pendingWebRtcSignals.get(uid);
+  if (!existing || existing.length === 0) {
+    pendingWebRtcSignals.delete(uid);
+    return [];
+  }
+  const fresh = existing.filter((item) => now - item.timestamp <= WEBRTC_SIGNAL_TTL_MS);
+  if (fresh.length === 0) {
+    pendingWebRtcSignals.delete(uid);
+    return [];
+  }
+  if (fresh.length > WEBRTC_SIGNAL_MAX_PER_USER) {
+    fresh.splice(0, fresh.length - WEBRTC_SIGNAL_MAX_PER_USER);
+  }
+  pendingWebRtcSignals.set(uid, fresh);
+  return fresh;
+}
+
+function pruneWebRtcCursors(now = Date.now()) {
+  if (webRtcTokenCursor.size < 400) return;
+  for (const [k, v] of webRtcTokenCursor.entries()) {
+    if (!v || now - v.updatedAt > 10 * 60 * 1000) {
+      webRtcTokenCursor.delete(k);
+    }
+  }
+}
 
 app.post('/api/webrtc/signal', auth, wrap(async (req, res) => {
   const { to, signal, callId } = req.body || {};
   if (!to || !signal) throw new HttpError(400, 'to and signal payload required');
+  const now = Date.now();
+  const seq = ++webRtcSignalSeq;
   const payload = {
+    seq,
     from: req.user.id,
     fromUser: publicUser(req.user),
     signal,
     callId: callId || '',
-    timestamp: Date.now(),
+    timestamp: now,
   };
 
   // 1. Deliver immediately over SSE
   notify([to], 'webrtc-signal', payload);
 
-  // 2. Queue in mailbox for instant HTTP polling retrieval / recovery
-  if (!pendingWebRtcSignals.has(to)) pendingWebRtcSignals.set(to, []);
-  const q = pendingWebRtcSignals.get(to);
+  // 2. Retain in non-destructive ring buffer so multiple tabs/devices and SSE+HTTP never steal signals
+  const q = pruneWebRtcSignals(to, now);
   q.push(payload);
-  if (q.length > 200) q.shift();
+  if (q.length > WEBRTC_SIGNAL_MAX_PER_USER) {
+    q.splice(0, q.length - WEBRTC_SIGNAL_MAX_PER_USER);
+  }
+  pendingWebRtcSignals.set(to, q);
 
-  res.json({ ok: true });
+  res.json({ ok: true, seq });
 }));
 
 app.get('/api/webrtc/signals', auth, (req, res) => {
   const uid = req.user.id;
-  const list = pendingWebRtcSignals.get(uid) || [];
-  pendingWebRtcSignals.delete(uid);
-  res.json({ signals: list });
+  const now = Date.now();
+  pruneWebRtcCursors(now);
+  const all = pruneWebRtcSignals(uid, now);
+  const cursorKey = `${uid}:poll:${req.session || 'default'}`;
+
+  let effectiveAfter = 0;
+  if (req.query.after !== undefined && req.query.after !== '') {
+    const parsed = Number(req.query.after);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      // Reset cursor gracefully if server restarted and seq counter is lower than client cursor
+      effectiveAfter = parsed > webRtcSignalSeq ? 0 : parsed;
+    }
+  } else {
+    const prev = webRtcTokenCursor.get(cursorKey)?.seq || 0;
+    effectiveAfter = prev > webRtcSignalSeq ? 0 : prev;
+  }
+
+  const list = all.filter((item) => item.seq > effectiveAfter);
+  const cursor = all.length > 0 ? all[all.length - 1].seq : effectiveAfter;
+  webRtcTokenCursor.set(cursorKey, { seq: cursor, updatedAt: now });
+
+  res.json({ signals: list, cursor });
 });
 
 // ---------------------------------------------------------------- File uploads
@@ -2021,9 +2064,13 @@ app.get('/api/events', auth, (req, res) => {
   const wasOnline = (streams.get(uid)?.size || 0) > 0;
   if (!streams.has(uid)) streams.set(uid, new Set());
   streams.get(uid).add(res);
-  const queued = pendingWebRtcSignals.get(uid) || [];
+  const now = Date.now();
+  const sseCursorKey = `${uid}:sse:${req.session || 'default'}`;
+  const prevSseSeq = webRtcTokenCursor.get(sseCursorKey)?.seq || 0;
+  const effectiveAfter = prevSseSeq > webRtcSignalSeq ? 0 : prevSseSeq;
+  const queued = pruneWebRtcSignals(uid, now).filter((item) => item.seq > effectiveAfter);
   if (queued.length > 0) {
-    pendingWebRtcSignals.delete(uid);
+    webRtcTokenCursor.set(sseCursorKey, { seq: queued[queued.length - 1].seq, updatedAt: now });
     queued.forEach((item) => {
       res.write(`event: webrtc-signal\ndata: ${JSON.stringify(item)}\n\n`);
     });

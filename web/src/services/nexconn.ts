@@ -73,34 +73,17 @@ class NexconnService {
   private remoteStreams: Map<string, MediaStream> = new Map();
   private remoteVideoElements: Map<string, HTMLVideoElement> = new Map();
   private remoteAudioElements: Map<string, HTMLAudioElement> = new Map();
-  private remoteGainNodes: Map<string, GainNode> = new Map();
+  private remoteAudioBoostNodes: Map<string, { trackId: string; source: MediaStreamAudioSourceNode; gain: GainNode }> = new Map();
   private audioContext: AudioContext | null = null;
   public gameAudioMode: boolean = false;
-  public gameAudioVolume: number = 1.5;
+  public gameAudioVolume: number = 1.0;
   private isDeafened: boolean = false;
   private currentCallId: string = '';
   private currentUserId: string = '';
   private seenSignals: Set<string> = new Set();
   private iceServers: RTCIceServer[] = [
-    { urls: 'stun:stun.l.google.com:19302' },
-    { urls: 'stun:stun1.l.google.com:19302' },
-    { urls: 'stun:stun2.l.google.com:19302' },
-    { urls: 'stun:stun3.l.google.com:19302' },
-    { urls: 'stun:stun4.l.google.com:19302' },
     { urls: 'stun:stun.cloudflare.com:3478' },
-    { urls: 'stun:global.stun.twilio.com:3478' },
-    {
-      urls: [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:5349',
-        'turns:openrelay.metered.ca:5349?transport=tcp',
-      ],
-      username: 'openrelayproject',
-      credential: 'openrelayproject',
-    },
+    { urls: 'stun:stun.l.google.com:19302' },
   ];
 
   setCurrentUser(userId: string) {
@@ -117,7 +100,18 @@ class NexconnService {
 
   hasPeer(userId: string): boolean {
     const pc = this.peers.get(userId);
-    return !!pc && pc.connectionState !== 'closed' && pc.connectionState !== 'failed';
+    if (!pc) return false;
+    const state = this.getPeerConnectionState(userId);
+    return state !== 'closed' && state !== 'failed' && state !== 'disconnected';
+  }
+
+  prunePeers(activePeerIds: string[]) {
+    const keep = new Set(activePeerIds);
+    for (const peerId of Array.from(this.peers.keys())) {
+      if (!keep.has(peerId)) {
+        this.closePeer(peerId);
+      }
+    }
   }
 
   setIceServers(iceServers: RTCIceServer[]) {
@@ -129,6 +123,15 @@ class NexconnService {
   getPeerConnectionState(userId: string): RTCPeerConnectionState | 'new' {
     const pc = this.peers.get(userId);
     if (!pc) return 'new';
+    if (pc.signalingState === 'closed' || pc.connectionState === 'closed' || pc.iceConnectionState === 'closed') {
+      return 'closed';
+    }
+    if (pc.connectionState === 'failed' || pc.iceConnectionState === 'failed') {
+      return 'failed';
+    }
+    if (pc.connectionState === 'disconnected' || pc.iceConnectionState === 'disconnected') {
+      return 'disconnected';
+    }
     if (pc.connectionState === 'connected' || pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
       return 'connected';
     }
@@ -609,9 +612,19 @@ class NexconnService {
     return fallbackId;
   }
 
+  private isLocalMeshCallId(callId?: string): boolean {
+    return (
+      !callId ||
+      callId.startsWith('vc_') ||
+      callId.startsWith('dc_') ||
+      callId.startsWith('nccall_') ||
+      callId.startsWith('live_')
+    );
+  }
+
   async acceptCall(callId: string, video: boolean) {
     await this.ensureLocalMedia(true, video);
-    if (this.mode === 'connected' && this.callEngine && callId && !callId.startsWith('dc_') && !callId.startsWith('nccall_')) {
+    if (this.mode === 'connected' && this.callEngine && !this.isLocalMeshCallId(callId)) {
       try {
         const res = await this.callEngine.acceptCall({ callId });
         this.log('call', 'NCCallEngine.acceptCall', `callId=${callId} code=${res.code}`, res.code === 0 ? 'ok' : 'warn');
@@ -625,7 +638,7 @@ class NexconnService {
 
   async joinCall(callId: string, video = false) {
     await this.ensureLocalMedia(true, video);
-    if (this.mode === 'connected' && this.callEngine && callId && !callId.startsWith('nccall_')) {
+    if (this.mode === 'connected' && this.callEngine && !this.isLocalMeshCallId(callId)) {
       try {
         const res = await this.callEngine.joinCall({ callId });
         this.log('call', 'NCCallEngine.joinCall', `callId=${callId} code=${res.code}`, res.code === 0 ? 'ok' : 'warn');
@@ -649,7 +662,7 @@ class NexconnService {
 
   async endCall(callId?: string) {
     this.stopMediaTracks();
-    if (this.mode === 'connected' && this.callEngine && (!callId || (!callId.startsWith('dc_') && !callId.startsWith('nccall_')))) {
+    if (this.mode === 'connected' && this.callEngine && !this.isLocalMeshCallId(callId)) {
       try {
         await this.callEngine.endCall(callId ? { callId } : {});
         this.log('call', 'NCCallEngine.endCall', `callId=${callId || 'current'}`, 'info');
@@ -759,15 +772,64 @@ class NexconnService {
           this.audioContext = new AudioCtx();
         }
         if (this.audioContext.state === 'suspended') {
-          this.audioContext.resume().catch(() => {});
+          this.audioContext.resume().then(() => {
+            this.applyAudioVolume().catch(() => {});
+          }).catch(() => {});
         }
       }
       this.remoteAudioElements.forEach((audio) => {
-        if (audio.srcObject) {
+        audio.muted = this.isDeafened;
+        audio.volume = this.isDeafened ? 0 : Math.max(0.0, Math.min(1.0, this.gameAudioVolume));
+        if (audio.srcObject && audio.paused) {
           audio.play().catch(() => {});
         }
       });
     } catch {}
+  }
+
+  private syncRemoteAudioBoost(userId: string, audioTrack: MediaStreamTrack | null) {
+    const existing = this.remoteAudioBoostNodes.get(userId);
+    const extraGain = this.isDeafened ? 0 : Math.max(0.0, this.gameAudioVolume - 1.0);
+
+    if (!audioTrack || audioTrack.readyState !== 'live' || extraGain <= 0.001) {
+      if (existing) {
+        try { existing.source.disconnect(); } catch {}
+        try { existing.gain.disconnect(); } catch {}
+        this.remoteAudioBoostNodes.delete(userId);
+      }
+      return;
+    }
+
+    if (existing && existing.trackId === audioTrack.id) {
+      try { existing.gain.gain.value = extraGain; } catch {}
+      return;
+    }
+
+    if (existing) {
+      try { existing.source.disconnect(); } catch {}
+      try { existing.gain.disconnect(); } catch {}
+      this.remoteAudioBoostNodes.delete(userId);
+    }
+
+    try {
+      const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtx) return;
+      if (!this.audioContext || this.audioContext.state === 'closed') {
+        this.audioContext = new AudioCtx();
+      }
+      if (this.audioContext.state === 'suspended') {
+        this.audioContext.resume().catch(() => {});
+      }
+      // Only connect additive digital boost above 100%; base 0..100% always plays directly through unmuted <audio>
+      const source = this.audioContext.createMediaStreamSource(new MediaStream([audioTrack]));
+      const gain = this.audioContext.createGain();
+      gain.gain.value = extraGain;
+      source.connect(gain);
+      gain.connect(this.audioContext.destination);
+      this.remoteAudioBoostNodes.set(userId, { trackId: audioTrack.id, source, gain });
+    } catch (webaudioErr) {
+      console.warn('[WebAudio] Digital boost fallback to native HTMLAudioElement:', webaudioErr);
+    }
   }
 
   playRemoteAudio(userId: string, stream: MediaStream) {
@@ -775,6 +837,7 @@ class NexconnService {
     try {
       const audioTrack = stream.getAudioTracks().find((t) => t.readyState === 'live') || stream.getAudioTracks()[0];
       if (!audioTrack) return;
+      audioTrack.enabled = true;
 
       let audio = this.remoteAudioElements.get(userId);
       if (!audio) {
@@ -791,37 +854,15 @@ class NexconnService {
         this.remoteAudioElements.set(userId, audio);
       }
 
-      if (audio.muted !== this.isDeafened) {
-        audio.muted = this.isDeafened;
-      }
-      audio.volume = Math.max(0.0, Math.min(1.0, this.gameAudioVolume));
+      // Never mute <audio> unless user explicitly deafened (prevents Chromium Bug #933677 & suspended AudioContext silence)
+      audio.muted = this.isDeafened;
+      audio.volume = this.isDeafened ? 0 : Math.max(0.0, Math.min(1.0, this.gameAudioVolume));
 
-      // Route through Web Audio GainNode for digital boost up to 250%
-      if (!this.remoteGainNodes.has(userId)) {
-        try {
-          const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
-          if (AudioCtx) {
-            if (!this.audioContext || this.audioContext.state === 'closed') {
-              this.audioContext = new AudioCtx();
-            }
-            if (this.audioContext.state === 'suspended') {
-              this.audioContext.resume().catch(() => {});
-            }
-            const src = this.audioContext.createMediaStreamSource(new MediaStream([audioTrack]));
-            const gain = this.audioContext.createGain();
-            gain.gain.value = this.isDeafened ? 0 : this.gameAudioVolume;
-            src.connect(gain);
-            gain.connect(this.audioContext.destination);
-            this.remoteGainNodes.set(userId, gain);
-            audio.muted = true; // Web Audio node handles sound output with gain boost
-          }
-        } catch (webaudioErr) {
-          console.warn('[WebAudio] Fallback to HTMLAudioElement:', webaudioErr);
-        }
-      }
       const curAudioTrack = (audio.srcObject as MediaStream)?.getAudioTracks()[0] || null;
-      if (curAudioTrack !== audioTrack) {
+      if (!curAudioTrack || curAudioTrack.id !== audioTrack.id) {
         audio.srcObject = new MediaStream([audioTrack]);
+      }
+      if (audio.paused) {
         const p = audio.play();
         if (p !== undefined) {
           p.catch((err) => {
@@ -829,7 +870,9 @@ class NexconnService {
           });
         }
       }
-      this.log('call', 'VoiceChat.remoteAudioAttached', `userId=${userId}`, 'ok');
+
+      this.syncRemoteAudioBoost(userId, audioTrack);
+      this.log('call', 'VoiceChat.remoteAudioAttached', `userId=${userId} track=${audioTrack.id}`, 'ok');
     } catch (e: any) {
       console.error('[VoiceChat] Failed to attach audio stream:', e);
     }
@@ -839,12 +882,15 @@ class NexconnService {
     this.isDeafened = deaf;
     this.remoteAudioElements.forEach((audio) => {
       audio.muted = deaf;
+      audio.volume = deaf ? 0 : Math.max(0.0, Math.min(1.0, this.gameAudioVolume));
+      if (!deaf && audio.srcObject && audio.paused) {
+        audio.play().catch(() => {});
+      }
     });
-    this.remoteGainNodes.forEach((gainNode) => {
-      try {
-        gainNode.gain.value = deaf ? 0 : this.gameAudioVolume;
-      } catch {}
-    });
+    for (const [uid, rStream] of this.remoteStreams.entries()) {
+      const track = rStream.getAudioTracks().find((t) => t.readyState === 'live') || rStream.getAudioTracks()[0] || null;
+      this.syncRemoteAudioBoost(uid, track);
+    }
   }
 
   getAudioConstraints(isGameMode: boolean = this.gameAudioMode): MediaTrackConstraints {
@@ -901,17 +947,19 @@ class NexconnService {
 
   async applyAudioVolume(): Promise<void> {
     const vol = this.gameAudioVolume;
-    this.remoteGainNodes.forEach((gainNode) => {
-      try {
-        gainNode.gain.value = this.isDeafened ? 0 : vol;
-      } catch {}
-    });
     this.remoteAudioElements.forEach((audio) => {
       try {
-        audio.volume = Math.max(0.0, Math.min(1.0, vol));
-        if (this.isDeafened) audio.muted = true;
+        audio.muted = this.isDeafened;
+        audio.volume = this.isDeafened ? 0 : Math.max(0.0, Math.min(1.0, vol));
+        if (!this.isDeafened && audio.srcObject && audio.paused) {
+          audio.play().catch(() => {});
+        }
       } catch {}
     });
+    for (const [uid, rStream] of this.remoteStreams.entries()) {
+      const track = rStream.getAudioTracks().find((t) => t.readyState === 'live') || rStream.getAudioTracks()[0] || null;
+      this.syncRemoteAudioBoost(uid, track);
+    }
   }
 
   getBroadcastStream(): MediaStream {
@@ -951,6 +999,7 @@ class NexconnService {
   //    camera / screen toggles use replaceTrack() with zero renegotiation.
   // ------------------------------------------------------------------
   private localSid: Map<string, string> = new Map();
+  private localOfferId: Map<string, string> = new Map();
   private remoteSid: Map<string, string> = new Map();
   private lastHelloAt: Map<string, number> = new Map();
   private offerInFlight: Set<string> = new Set();
@@ -972,7 +1021,7 @@ class NexconnService {
           if (queued.length > 0) {
             this.sendSignal(to, { type: 'candidates', candidates: queued, sid });
           }
-        }, 40)
+        }, 30)
       );
     }
   }
@@ -996,12 +1045,13 @@ class NexconnService {
     }
     const pc = new RTCPeerConnection({
       iceServers: this.getIceServers(),
-      iceCandidatePoolSize: 4,
+      iceCandidatePoolSize: 2,
       bundlePolicy: 'max-bundle',
     });
     const sid = this.newSid();
     this.peers.set(remoteUserId, pc);
     this.localSid.set(remoteUserId, sid);
+    this.localOfferId.delete(remoteUserId);
     this.peerConnectingSince.set(remoteUserId, Date.now());
 
     pc.onconnectionstatechange = () => {
@@ -1018,12 +1068,15 @@ class NexconnService {
         const vel = this.remoteVideoElements.get(remoteUserId);
         if (vel && vel.paused) vel.play().catch(() => {});
       } else if (pc.connectionState === 'disconnected') {
-        this.peerConnectingSince.set(remoteUserId, Date.now());
+        if (!this.peerConnectingSince.get(remoteUserId)) {
+          this.peerConnectingSince.set(remoteUserId, Date.now());
+        }
       } else if (pc.connectionState === 'failed') {
         this.peerConnectingSince.set(remoteUserId, 0);
         if (this.isOfferer(remoteUserId)) {
           this.startOffer(remoteUserId, true, true).catch(() => {});
         } else {
+          this.lastHelloAt.delete(remoteUserId);
           this.sendSignal(remoteUserId, { type: 'hello', rsid: '' });
         }
       }
@@ -1039,13 +1092,20 @@ class NexconnService {
         pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed' ? 'ok' : 'info'
       );
       if (pc.iceConnectionState === 'connected' || pc.iceConnectionState === 'completed') {
+        this.peerConnectingSince.set(remoteUserId, 0);
         this.unlockAudio();
         const vel = this.remoteVideoElements.get(remoteUserId);
         if (vel && vel.paused) vel.play().catch(() => {});
+      } else if (pc.iceConnectionState === 'disconnected') {
+        if (!this.peerConnectingSince.get(remoteUserId)) {
+          this.peerConnectingSince.set(remoteUserId, Date.now());
+        }
       } else if (pc.iceConnectionState === 'failed') {
+        this.peerConnectingSince.set(remoteUserId, 0);
         if (this.isOfferer(remoteUserId)) {
           this.startOffer(remoteUserId, true, true).catch(() => {});
         } else {
+          this.lastHelloAt.delete(remoteUserId);
           this.sendSignal(remoteUserId, { type: 'hello', rsid: '' });
         }
       }
@@ -1155,6 +1215,11 @@ class NexconnService {
         if (tr.direction !== 'sendrecv') {
           try { tr.direction = 'sendrecv'; } catch {}
         }
+        try {
+          if (typeof (tr.sender as any).setStreams === 'function') {
+            (tr.sender as any).setStreams(broadcastStream);
+          }
+        } catch {}
         if (tr.sender.track !== liveAudio) {
           await tr.sender.replaceTrack(liveAudio).catch(() => {});
         }
@@ -1170,6 +1235,11 @@ class NexconnService {
         if (tr.direction !== 'sendrecv') {
           try { tr.direction = 'sendrecv'; } catch {}
         }
+        try {
+          if (typeof (tr.sender as any).setStreams === 'function') {
+            (tr.sender as any).setStreams(broadcastStream);
+          }
+        } catch {}
         if (tr.sender.track !== liveVideo) {
           await tr.sender.replaceTrack(liveVideo).catch(() => {});
         }
@@ -1211,7 +1281,11 @@ class NexconnService {
       await this.startOffer(peerId, true);
     } else {
       this.lastHelloAt.delete(peerId);
-      this.sendSignal(peerId, { type: 'hello', rsid: '' });
+      this.sendSignal(peerId, {
+        type: 'hello',
+        rsid: this.remoteSid.get(peerId) || '',
+        renegotiate: true,
+      });
     }
   }
 
@@ -1220,20 +1294,34 @@ class NexconnService {
     this.offerInFlight.add(remoteUserId);
     try {
       let pc = this.peers.get(remoteUserId);
+      const now = Date.now();
+      const connectingSince = this.peerConnectingSince.get(remoteUserId) || 0;
+      const age = connectingSince > 0 ? now - connectingSince : 0;
+
       if (!force && pc && pc.signalingState !== 'closed') {
         const state = this.getPeerConnectionState(remoteUserId);
-        const age = Date.now() - (this.peerConnectingSince.get(remoteUserId) || 0);
         if (state === 'connected') return;
         if (pc.signalingState === 'have-local-offer' && age < 4000) return;
       }
 
-      // If no connection exists or if previous is completely closed, create fresh one
-      if (!pc || pc.signalingState === 'closed') {
+      // Never overwrite an in-flight/non-stable offer on the same RTCPeerConnection/sid:
+      // if retrying a stalled/failed/unstable connection, create a fresh RTCPeerConnection with a new sid.
+      if (
+        !pc ||
+        pc.signalingState === 'closed' ||
+        pc.connectionState === 'failed' ||
+        pc.iceConnectionState === 'failed' ||
+        (force && pc.signalingState !== 'stable')
+      ) {
         pc = this.createPeerConnection(remoteUserId, true);
         this.remoteSid.delete(remoteUserId);
+      } else {
+        this.peerConnectingSince.set(remoteUserId, now);
       }
 
       await this.attachLocalTracks(pc);
+      const oid = this.newSid();
+      this.localOfferId.set(remoteUserId, oid);
       const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       if (this.peers.get(remoteUserId) !== pc) return;
       await pc.setLocalDescription(offer);
@@ -1242,6 +1330,7 @@ class NexconnService {
         type: 'offer',
         sdp: { type: offer.type, sdp: offer.sdp },
         sid: this.localSid.get(remoteUserId),
+        oid,
         seq: Date.now(),
       });
       this.log('call', 'WebRTC.offerSent', `to=${remoteUserId} iceRestart=${iceRestart}`, 'ok');
@@ -1262,15 +1351,16 @@ class NexconnService {
     if (pc && pc.signalingState !== 'closed') {
       const state = this.getPeerConnectionState(remoteUserId);
       if (state === 'connected') return;
-      const age = Date.now() - (this.peerConnectingSince.get(remoteUserId) || 0);
-      if (state !== 'failed' && age < 8000) return; // negotiation still in progress
+      const since = this.peerConnectingSince.get(remoteUserId) || 0;
+      const age = since > 0 ? Date.now() - since : 999999;
+      if (state !== 'failed' && age < 4500) return; // negotiation still in progress
     }
 
     if (this.isOfferer(remoteUserId)) {
       await this.startOffer(remoteUserId, !!pc);
     } else {
       const last = this.lastHelloAt.get(remoteUserId) || 0;
-      if (Date.now() - last < 3000) return;
+      if (Date.now() - last < 1500) return;
       this.lastHelloAt.set(remoteUserId, Date.now());
       await this.sendSignal(remoteUserId, { type: 'hello', rsid: this.remoteSid.get(remoteUserId) || '' });
       this.log('call', 'WebRTC.helloSent', `to=${remoteUserId}`, 'info');
@@ -1311,9 +1401,9 @@ class NexconnService {
         : signal.type === 'candidates'
           ? JSON.stringify(signal.candidates || [])
           : signal.type === 'hello'
-            ? `${signal.rsid || ''}:${Math.floor(Date.now() / 2000)}`
+            ? `${signal.rsid || ''}:${signal.renegotiate ? 'r' : 'h'}:${Math.floor(Date.now() / 1200)}`
             : (typeof signal.sdp === 'string' ? signal.sdp : signal.sdp?.sdp || '');
-    const sigKey = `${fromUserId}:${signal.type}:${signal.sid || ''}:${signal.seq || ''}:${body}`;
+    const sigKey = `${fromUserId}:${signal.type}:${signal.sid || ''}:${signal.oid || ''}:${signal.seq || ''}:${body}`;
     if (this.seenSignals.has(sigKey)) return;
     this.seenSignals.add(sigKey);
     if (this.seenSignals.size > 800) {
@@ -1325,9 +1415,27 @@ class NexconnService {
       if (signal.type === 'hello') {
         if (!this.isOfferer(fromUserId)) return;
         if (callId) this.currentCallId = callId;
+        if (this.offerInFlight.has(fromUserId)) return;
+
         const pc = this.peers.get(fromUserId);
         const state = pc ? this.getPeerConnectionState(fromUserId) : 'none';
-        if (pc && state === 'connected' && signal.rsid && signal.rsid === this.localSid.get(fromUserId)) return;
+        const localSid = this.localSid.get(fromUserId) || '';
+        const since = this.peerConnectingSince.get(fromUserId) || 0;
+        const age = since > 0 ? Date.now() - since : 0;
+
+        if (!signal.renegotiate && pc && state === 'connected' && signal.rsid && signal.rsid === localSid) {
+          return;
+        }
+        // Prevent simultaneous-join race: if we ALREADY just sent an offer (< 3.5s ago),
+        // ignore the answerer's initial hello so we don't clobber our in-flight offer!
+        if (!signal.renegotiate && pc && pc.signalingState === 'have-local-offer' && age < 3500) {
+          return;
+        }
+        // If peer lost/recreated its RTCPeerConnection (rsid is empty while we previously had a remoteSid),
+        // discard our stale RTCPeerConnection so startOffer creates a clean new session with fresh ICE credentials.
+        if (!signal.renegotiate && !signal.rsid && this.remoteSid.has(fromUserId)) {
+          this.closePeer(fromUserId);
+        }
         await this.startOffer(fromUserId, true);
         return;
       }
@@ -1359,6 +1467,7 @@ class NexconnService {
           sdp: { type: answer.type, sdp: answer.sdp },
           sid: this.localSid.get(fromUserId),
           tsid: rsid,
+          toid: signal.oid || '',
         });
         this.log('call', 'WebRTC.answerSent', `to=${fromUserId}`, 'ok');
 
@@ -1371,7 +1480,9 @@ class NexconnService {
       if (signal.type === 'answer') {
         const pc = this.peers.get(fromUserId);
         if (!pc || pc.signalingState !== 'have-local-offer') return;
-        if (signal.tsid && signal.tsid !== this.localSid.get(fromUserId)) return; // answer to an old offer
+        if (signal.tsid && signal.tsid !== this.localSid.get(fromUserId)) return; // answer to an old PC
+        const expectedOid = this.localOfferId.get(fromUserId);
+        if (signal.toid && expectedOid && signal.toid !== expectedOid) return; // answer to a superseded offer
         const rsid: string = signal.sid || 'legacy';
         const descInit: RTCSessionDescriptionInit =
           typeof signal.sdp === 'object' && signal.sdp !== null
@@ -1663,10 +1774,11 @@ class NexconnService {
       } catch {}
       this.remoteAudioElements.delete(userId);
     }
-    const gain = this.remoteGainNodes.get(userId);
-    if (gain) {
-      try { gain.disconnect(); } catch {}
-      this.remoteGainNodes.delete(userId);
+    const boost = this.remoteAudioBoostNodes.get(userId);
+    if (boost) {
+      try { boost.source.disconnect(); } catch {}
+      try { boost.gain.disconnect(); } catch {}
+      this.remoteAudioBoostNodes.delete(userId);
     }
     this.remoteStreams.delete(userId);
     this.remoteVideoElements.delete(userId);
@@ -1674,6 +1786,7 @@ class NexconnService {
       if (key.startsWith(`${userId}:`)) this.pendingCandidates.delete(key);
     }
     this.localSid.delete(userId);
+    this.localOfferId.delete(userId);
     this.remoteSid.delete(userId);
     this.lastHelloAt.delete(userId);
     this.peerConnectingSince.delete(userId);
@@ -1693,6 +1806,7 @@ class NexconnService {
     this.peers.clear();
     this.pendingCandidates.clear();
     this.localSid.clear();
+    this.localOfferId.clear();
     this.remoteSid.clear();
     this.lastHelloAt.clear();
     this.remoteStreams.clear();
@@ -1705,10 +1819,11 @@ class NexconnService {
       } catch {}
     });
     this.remoteAudioElements.clear();
-    this.remoteGainNodes.forEach((gain) => {
-      try { gain.disconnect(); } catch {}
+    this.remoteAudioBoostNodes.forEach((boost) => {
+      try { boost.source.disconnect(); } catch {}
+      try { boost.gain.disconnect(); } catch {}
     });
-    this.remoteGainNodes.clear();
+    this.remoteAudioBoostNodes.clear();
   }
 }
 

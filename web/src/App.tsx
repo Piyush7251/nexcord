@@ -291,6 +291,7 @@ export function App() {
   const activeTargetKeyRef = useRef('');
   const myVoiceRef = useRef<{ serverId: string; channelId: string } | null>(null);
   const meRef = useRef<User | null>(null);
+  const webrtcSignalCursorRef = useRef<number>(0);
 
   useEffect(() => {
     myVoiceRef.current = myVoice;
@@ -345,18 +346,38 @@ export function App() {
       isLiveStageActive;
     if (!isCallActive) return;
 
-    const timer = setInterval(async () => {
+    let cancelled = false;
+    let inFlight = false;
+    const pollSignals = async () => {
+      if (cancelled || inFlight) return;
+      inFlight = true;
       try {
-        const res = await api.getWebRtcSignals();
-        if (res?.signals && res.signals.length > 0) {
+        const res = await api.getWebRtcSignals(webrtcSignalCursorRef.current);
+        if (typeof res?.cursor === 'number' && res.cursor >= 0) {
+          webrtcSignalCursorRef.current = res.cursor;
+        }
+        if (!cancelled && res?.signals && res.signals.length > 0) {
           for (const s of res.signals) {
+            if (typeof s.seq === 'number' && s.seq > webrtcSignalCursorRef.current) {
+              webrtcSignalCursorRef.current = s.seq;
+            }
             nexconn.handleWebRtcSignal(s.from, s.signal, s.callId);
           }
         }
-      } catch {}
-    }, 250);
+      } catch {
+        // ignore transient network poll errors
+      } finally {
+        inFlight = false;
+      }
+    };
 
-    return () => clearInterval(timer);
+    pollSignals();
+    const timer = setInterval(pollSignals, 250);
+
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
   }, [me, callState.status, activeDirectCall, myVoice, isLiveStageActive]);
 
   // Self-healing WebRTC watchdog (reconnects stalled or failed peer connections)
@@ -365,7 +386,7 @@ export function App() {
     const callId = nexconn.getCurrentCallId() || callState.callId;
     if (!callId) return;
 
-    const timer = setInterval(() => {
+    const checkPeers = () => {
       const myId = meRef.current?.id;
       if (!myId) return;
       callState.peerIds.forEach((pid) => {
@@ -374,9 +395,15 @@ export function App() {
           nexconn.connectToPeer(pid, callId).catch(() => {});
         }
       });
-    }, 2500);
+    };
 
-    return () => clearInterval(timer);
+    const quickKick = setTimeout(checkPeers, 350);
+    const timer = setInterval(checkPeers, 1500);
+
+    return () => {
+      clearTimeout(quickKick);
+      clearInterval(timer);
+    };
   }, [me, myVoice, callState.status, callState.callId, callState.peerIds]);
 
   // Ringtone pulse while a 1:1 direct call is ringing
@@ -430,7 +457,10 @@ export function App() {
   const runSync = useCallback(async () => {
     const data = await api.sync();
     setMe(data.me);
-    if (data.me) nexconn.setCurrentUser(data.me.id);
+    if (data.me) {
+      meRef.current = data.me;
+      nexconn.setCurrentUser(data.me.id);
+    }
     setServers(data.servers);
     setUsers(data.users);
     setFriends(data.friends);
@@ -492,6 +522,7 @@ export function App() {
           }
           return prev;
         });
+        nexconn.prunePeers(peerIds);
         peerIds.forEach((pid) => {
           if (!nexconn.hasPeer(pid)) {
             maybeConnectToPeer(pid, nexconn.getCurrentCallId());
@@ -606,6 +637,8 @@ export function App() {
       }
       try {
         const res = await api.me();
+        meRef.current = res.user;
+        nexconn.setCurrentUser(res.user.id);
         setMe(res.user);
         try {
           localStorage.setItem('nexcord_cached_user', JSON.stringify(res.user));
@@ -623,7 +656,12 @@ export function App() {
           try {
             const cached = localStorage.getItem('nexcord_cached_user');
             if (cached) {
-              setMe(JSON.parse(cached));
+              const parsedUser = JSON.parse(cached);
+              if (parsedUser?.id) {
+                meRef.current = parsedUser;
+                nexconn.setCurrentUser(parsedUser.id);
+              }
+              setMe(parsedUser);
             }
           } catch {}
         }
@@ -734,6 +772,10 @@ export function App() {
           myVoiceRef.current.serverId === serverId &&
           myVoiceRef.current.channelId === channelId
         ) {
+          // Drop any stale peer session if the user refreshed/rejoined before presence timed out
+          if (userId && userId !== meRef.current?.id) {
+            nexconn.closePeer(userId);
+          }
           setCallState((prev) => {
             const peers = Array.from(new Set([...prev.peerIds, userId]));
             return { ...prev, peerIds: peers };
@@ -1234,7 +1276,11 @@ export function App() {
     opts?: { phone?: string; contactName?: string },
   ) => {
     nexconn.unlockAudio();
-    const media = await nexconn.ensureLocalMedia(true, video);
+    const [rtcConfig, media] = await Promise.all([
+      api.getWebRtcConfig().catch(() => null),
+      nexconn.ensureLocalMedia(true, video),
+    ]);
+    if (rtcConfig?.iceServers?.length) nexconn.setIceServers(rtcConfig.iceServers);
     if (!media?.getAudioTracks().some((track) => track.readyState === 'live')) {
       const isSecure = typeof window !== 'undefined' ? window.isSecureContext : true;
       if (!isSecure) {
@@ -1261,15 +1307,6 @@ export function App() {
     setDirectCallExpanded(false);
     nexconn.setCurrentCallId(dc.callId);
 
-    // Best-effort Nexconn Call SDK telemetry if connected
-    nexconn
-      .startCall({
-        calleeIds: [peerId],
-        isGroup: false,
-        video,
-      })
-      .catch(() => {});
-
     setCallState({
       status: 'calling',
       callId: dc.callId,
@@ -1288,7 +1325,11 @@ export function App() {
 
   const acceptDirectCallSession = async (call: DirectCallSession, asVideo: boolean) => {
     nexconn.unlockAudio();
-    const media = await nexconn.ensureLocalMedia(true, asVideo);
+    const [rtcConfig, media] = await Promise.all([
+      api.getWebRtcConfig().catch(() => null),
+      nexconn.ensureLocalMedia(true, asVideo),
+    ]);
+    if (rtcConfig?.iceServers?.length) nexconn.setIceServers(rtcConfig.iceServers);
     if (!media?.getAudioTracks().some((track) => track.readyState === 'live')) {
       const isSecure = typeof window !== 'undefined' ? window.isSecureContext : true;
       if (!isSecure) {

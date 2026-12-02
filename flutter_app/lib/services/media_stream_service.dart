@@ -59,33 +59,17 @@ class MediaStreamService extends ChangeNotifier {
   bool _isMicMuted = false;
   bool _isDeafened = false;
   bool _gameAudioMode = false;
-  double _gameAudioVolume = 1.5;
+  double _gameAudioVolume = 1.0;
 
   // WebRTC PeerConnection Mesh State
   List<Map<String, dynamic>> _iceServers = [
-    {'urls': 'stun:stun.l.google.com:19302'},
-    {'urls': 'stun:stun1.l.google.com:19302'},
-    {'urls': 'stun:stun2.l.google.com:19302'},
-    {'urls': 'stun:stun3.l.google.com:19302'},
-    {'urls': 'stun:stun4.l.google.com:19302'},
     {'urls': 'stun:stun.cloudflare.com:3478'},
-    {'urls': 'stun:global.stun.twilio.com:3478'},
-    {
-      'urls': [
-        'turn:openrelay.metered.ca:80',
-        'turn:openrelay.metered.ca:443',
-        'turn:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:443?transport=tcp',
-        'turns:openrelay.metered.ca:5349',
-        'turns:openrelay.metered.ca:5349?transport=tcp',
-      ],
-      'username': 'openrelayproject',
-      'credential': 'openrelayproject',
-    },
+    {'urls': 'stun:stun.l.google.com:19302'},
   ];
 
   final Map<String, RTCPeerConnection> _peers = {};
   final Map<String, String> _localSid = {};
+  final Map<String, String> _localOfferId = {};
   final Map<String, String> _remoteSid = {};
   final Map<String, String> _peerStates = {};
   final Map<String, int> _peerConnectingSince = {};
@@ -106,6 +90,7 @@ class MediaStreamService extends ChangeNotifier {
   Timer? _signalPollTimer;
   Timer? _watchdogTimer;
   bool _pollingSignals = false;
+  int _lastSignalSeq = 0;
   bool _iceConfigFetched = false;
 
   // Getters for UI
@@ -225,12 +210,57 @@ class MediaStreamService extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> _configurePlatformAudio() async {
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      try {
+        if (_gameAudioMode) {
+          await Helper.setAndroidAudioConfiguration(AndroidAudioConfiguration(
+            manageAudioFocus: true,
+            androidAudioMode: AndroidAudioMode.normal,
+            androidAudioFocusMode: AndroidAudioFocusMode.gainTransientMayDuck,
+            androidAudioStreamType: AndroidAudioStreamType.music,
+          ));
+        } else {
+          await Helper.setAndroidAudioConfiguration(AndroidAudioConfiguration.communication);
+        }
+      } catch (_) {}
+    } else if (defaultTargetPlatform == TargetPlatform.iOS) {
+      try {
+        await Helper.setAppleAudioConfiguration(AppleAudioConfiguration(
+          appleAudioCategory: AppleAudioCategory.playAndRecord,
+          appleAudioCategoryOptions: {
+            AppleAudioCategoryOption.allowBluetooth,
+            AppleAudioCategoryOption.allowBluetoothA2DP,
+            AppleAudioCategoryOption.defaultToSpeaker,
+            if (_gameAudioMode) AppleAudioCategoryOption.mixWithOthers,
+          },
+          appleAudioMode: _gameAudioMode ? AppleAudioMode.gameChat : AppleAudioMode.videoChat,
+        ));
+        await Helper.ensureAudioSession();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _routeSpeakerOutput() async {
+    try {
+      if (_isDeafened) {
+        await Helper.setSpeakerphoneOn(false);
+      } else {
+        await Helper.setSpeakerphoneOnButPreferBluetooth();
+      }
+    } catch (_) {
+      try {
+        await Helper.setSpeakerphoneOn(!_isDeafened);
+      } catch (_) {}
+    }
+  }
+
   Future<void> _applyAudioVolume() async {
-    final vol = _gameAudioMode ? _gameAudioVolume : 1.0;
+    final remoteVol = _isDeafened ? 0.0 : (_gameAudioMode ? _gameAudioVolume : 1.0);
     if (_audioStream != null) {
       for (final track in _audioStream!.getAudioTracks()) {
         try {
-          await Helper.setVolume(vol, track);
+          await Helper.setVolume(1.0, track);
         } catch (e) {
           debugPrint('[MediaStreamService] Helper.setVolume error on local track: $e');
         }
@@ -239,7 +269,8 @@ class MediaStreamService extends ChangeNotifier {
     for (final stream in _remoteStreams.values) {
       for (final track in stream.getAudioTracks()) {
         try {
-          await Helper.setVolume(vol, track);
+          track.enabled = !_isDeafened;
+          await Helper.setVolume(remoteVol, track);
         } catch (e) {
           debugPrint('[MediaStreamService] Helper.setVolume error on remote track: $e');
         }
@@ -250,6 +281,7 @@ class MediaStreamService extends ChangeNotifier {
   Future<void> setGameAudioMode(bool enabled, {bool force = false}) async {
     if (_gameAudioMode == enabled && !force) return;
     _gameAudioMode = enabled;
+    await _configurePlatformAudio();
     await _reacquireAudioStream();
     notifyListeners();
   }
@@ -341,9 +373,7 @@ class MediaStreamService extends ChangeNotifier {
       _audioStream = stream;
       _applyMicMuteState();
       await _applyAudioVolume();
-      try {
-        await Helper.setSpeakerphoneOn(!_isDeafened);
-      } catch (_) {}
+      await _routeSpeakerOutput();
       await syncTracksToPeers(renegotiate: false);
       return true;
     } catch (e) {
@@ -367,12 +397,8 @@ class MediaStreamService extends ChangeNotifier {
 
   void setDeafened(bool deafened) {
     _isDeafened = deafened;
-    for (final stream in _remoteStreams.values) {
-      for (final track in stream.getAudioTracks()) {
-        track.enabled = !_isDeafened;
-      }
-    }
-    Helper.setSpeakerphoneOn(!_isDeafened).catchError((_) {});
+    _applyAudioVolume();
+    _routeSpeakerOutput();
     notifyListeners();
   }
 
@@ -587,6 +613,24 @@ class MediaStreamService extends ChangeNotifier {
   }
 
   // ------------------------------------------------------------- WebRTC Voice/Live Lifecycle
+  Future<void> prewarmForCall({
+    String callId = '',
+    bool video = false,
+  }) async {
+    if (callId.isNotEmpty) {
+      _currentCallId = callId;
+    }
+    _isMicMuted = false;
+    _isDeafened = false;
+    await _configurePlatformAudio();
+    await Future.wait([
+      refreshIceServers(),
+      ensureLocalAudio(),
+      if (video && !isCameraActive) startCamera(front: true),
+    ]);
+    _ensureTimers();
+  }
+
   Future<void> startVoiceSession({
     required String callId,
     required List<String> peerIds,
@@ -597,19 +641,11 @@ class MediaStreamService extends ChangeNotifier {
     _isMicMuted = micMuted;
     _isDeafened = deafened;
 
-    if (defaultTargetPlatform == TargetPlatform.android) {
-      try {
-        await Helper.setAndroidAudioConfiguration(AndroidAudioConfiguration(
-          manageAudioFocus: true,
-          androidAudioMode: AndroidAudioMode.normal,
-          androidAudioFocusMode: AndroidAudioFocusMode.gainTransientMayDuck,
-          androidAudioStreamType: AndroidAudioStreamType.music,
-        ));
-      } catch (_) {}
-    }
-
-    await refreshIceServers();
-    await ensureLocalAudio();
+    await _configurePlatformAudio();
+    await Future.wait([
+      refreshIceServers(),
+      ensureLocalAudio(),
+    ]);
     _ensureTimers();
     await syncActivePeers(peerIds, callId: callId);
     notifyListeners();
@@ -715,14 +751,21 @@ class MediaStreamService extends ChangeNotifier {
       await out?.dispose();
     } catch (_) {}
 
+    if (defaultTargetPlatform == TargetPlatform.android) {
+      Helper.clearAndroidCommunicationDevice().catchError((_) {});
+    }
+
     notifyListeners();
   }
 
   void _ensureTimers() {
-    _signalPollTimer ??= Timer.periodic(const Duration(milliseconds: 300), (_) {
+    if (_signalPollTimer == null) {
       _pollSignals();
-    });
-    _watchdogTimer ??= Timer.periodic(const Duration(milliseconds: 2500), (_) {
+      _signalPollTimer = Timer.periodic(const Duration(milliseconds: 220), (_) {
+        _pollSignals();
+      });
+    }
+    _watchdogTimer ??= Timer.periodic(const Duration(milliseconds: 1500), (_) {
       _runWatchdog();
     });
   }
@@ -733,8 +776,15 @@ class MediaStreamService extends ChangeNotifier {
     if (api == null || _currentUserId.isEmpty) return;
     _pollingSignals = true;
     try {
-      final signals = await api.getWebRtcSignals();
-      for (final item in signals) {
+      final batch = await api.pollWebRtcSignals(after: _lastSignalSeq);
+      if (batch.cursor >= 0) {
+        _lastSignalSeq = batch.cursor;
+      }
+      for (final item in batch.signals) {
+        final rawSeq = item['seq'];
+        if (rawSeq is int && rawSeq > _lastSignalSeq) {
+          _lastSignalSeq = rawSeq;
+        }
         final from = item['from']?.toString() ?? '';
         final rawSig = item['signal'];
         final callId = item['callId']?.toString() ?? '';
@@ -814,7 +864,7 @@ class MediaStreamService extends ChangeNotifier {
     list.add(map);
 
     if (_outgoingCandTimers[key]?.isActive == true) return;
-    _outgoingCandTimers[key] = Timer(const Duration(milliseconds: 140), () {
+    _outgoingCandTimers[key] = Timer(const Duration(milliseconds: 30), () {
       _outgoingCandTimers.remove(key);
       final batch = _outgoingCandBatches.remove(key);
       if (batch != null && batch.isNotEmpty) {
@@ -839,13 +889,14 @@ class MediaStreamService extends ChangeNotifier {
     final pc = await createPeerConnection({
       'iceServers': _iceServers,
       'sdpSemantics': 'unified-plan',
-      'iceCandidatePoolSize': 4,
+      'iceCandidatePoolSize': 2,
       'bundlePolicy': 'max-bundle',
     });
 
     final sid = _newSid();
     _peers[remoteUserId] = pc;
     _localSid[remoteUserId] = sid;
+    _localOfferId.remove(remoteUserId);
     _peerStates[remoteUserId] = 'connecting';
     _peerConnectingSince[remoteUserId] = DateTime.now().millisecondsSinceEpoch;
 
@@ -854,16 +905,19 @@ class MediaStreamService extends ChangeNotifier {
       if (state == RTCPeerConnectionState.RTCPeerConnectionStateConnected) {
         _peerStates[remoteUserId] = 'connected';
         _peerConnectingSince[remoteUserId] = 0;
-        Helper.setSpeakerphoneOn(!_isDeafened).catchError((_) {});
+        _routeSpeakerOutput();
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateDisconnected) {
         _peerStates[remoteUserId] = 'disconnected';
-        _peerConnectingSince[remoteUserId] = DateTime.now().millisecondsSinceEpoch;
+        if ((_peerConnectingSince[remoteUserId] ?? 0) == 0) {
+          _peerConnectingSince[remoteUserId] = DateTime.now().millisecondsSinceEpoch;
+        }
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateFailed) {
         _peerStates[remoteUserId] = 'failed';
         _peerConnectingSince[remoteUserId] = 0;
         if (_isOfferer(remoteUserId)) {
           _startOffer(remoteUserId, force: true, iceRestart: true);
         } else {
+          _lastHelloAt.remove(remoteUserId);
           _sendSignal(remoteUserId, {'type': 'hello', 'rsid': ''});
         }
       } else if (state == RTCPeerConnectionState.RTCPeerConnectionStateClosed) {
@@ -880,12 +934,19 @@ class MediaStreamService extends ChangeNotifier {
           state == RTCIceConnectionState.RTCIceConnectionStateCompleted) {
         _peerStates[remoteUserId] = 'connected';
         _peerConnectingSince[remoteUserId] = 0;
-        Helper.setSpeakerphoneOn(!_isDeafened).catchError((_) {});
+        _routeSpeakerOutput();
+      } else if (state == RTCIceConnectionState.RTCIceConnectionStateDisconnected) {
+        _peerStates[remoteUserId] = 'disconnected';
+        if ((_peerConnectingSince[remoteUserId] ?? 0) == 0) {
+          _peerConnectingSince[remoteUserId] = DateTime.now().millisecondsSinceEpoch;
+        }
       } else if (state == RTCIceConnectionState.RTCIceConnectionStateFailed) {
         _peerStates[remoteUserId] = 'failed';
+        _peerConnectingSince[remoteUserId] = 0;
         if (_isOfferer(remoteUserId)) {
           _startOffer(remoteUserId, force: true, iceRestart: true);
         } else {
+          _lastHelloAt.remove(remoteUserId);
           _sendSignal(remoteUserId, {'type': 'hello', 'rsid': ''});
         }
       }
@@ -959,16 +1020,15 @@ class MediaStreamService extends ChangeNotifier {
     _remoteStreams[remoteUserId] = stream;
 
     if (track.kind == 'audio') {
+      final targetVol = _isDeafened ? 0.0 : (_gameAudioMode ? _gameAudioVolume : 1.0);
       track.enabled = !_isDeafened;
-      Helper.setSpeakerphoneOn(!_isDeafened).catchError((_) {});
-      if (_gameAudioMode && _gameAudioVolume != 1.0) {
-        Helper.setVolume(_gameAudioVolume, track).catchError((_) {});
-      }
+      Helper.setVolume(targetVol, track).catchError((_) {});
+      _routeSpeakerOutput();
       track.onUnMute = () {
+        final vol = _isDeafened ? 0.0 : (_gameAudioMode ? _gameAudioVolume : 1.0);
         track.enabled = !_isDeafened;
-        if (_gameAudioMode && _gameAudioVolume != 1.0) {
-          Helper.setVolume(_gameAudioVolume, track).catchError((_) {});
-        }
+        Helper.setVolume(vol, track).catchError((_) {});
+        _routeSpeakerOutput();
         notifyListeners();
       };
     } else if (track.kind == 'video') {
@@ -1022,19 +1082,15 @@ class MediaStreamService extends ChangeNotifier {
         await tr.setDirection(TransceiverDirection.SendRecv).catchError((_) {});
         if (tr.sender.track?.id != liveAudio?.id) {
           await tr.sender.replaceTrack(liveAudio).catchError((_) {});
-          if (liveAudio != null) {
-            await tr.sender.setStreams([outbound]).catchError((_) {});
-          }
         }
+        await tr.sender.setStreams([outbound]).catchError((_) {});
       } else if (kind == 'video' && !hasVideo) {
         hasVideo = true;
         await tr.setDirection(TransceiverDirection.SendRecv).catchError((_) {});
         if (tr.sender.track?.id != liveVideo?.id) {
           await tr.sender.replaceTrack(liveVideo).catchError((_) {});
-          if (liveVideo != null) {
-            await tr.sender.setStreams([outbound]).catchError((_) {});
-          }
         }
+        await tr.sender.setStreams([outbound]).catchError((_) {});
       }
     }
 
@@ -1085,7 +1141,11 @@ class MediaStreamService extends ChangeNotifier {
       await _startOffer(peerId, force: true);
     } else {
       _lastHelloAt.remove(peerId);
-      await _sendSignal(peerId, {'type': 'hello', 'rsid': ''});
+      await _sendSignal(peerId, {
+        'type': 'hello',
+        'rsid': _remoteSid[peerId] ?? '',
+        'renegotiate': true,
+      });
     }
   }
 
@@ -1098,15 +1158,16 @@ class MediaStreamService extends ChangeNotifier {
     if (pc != null && pc.signalingState != RTCSignalingState.RTCSignalingStateClosed) {
       final state = getPeerState(remoteUserId);
       if (state == 'connected') return;
-      final age = DateTime.now().millisecondsSinceEpoch - (_peerConnectingSince[remoteUserId] ?? 0);
-      if (state != 'failed' && age < 8000) return;
+      final since = _peerConnectingSince[remoteUserId] ?? 0;
+      final age = since > 0 ? (DateTime.now().millisecondsSinceEpoch - since) : 999999;
+      if (state != 'failed' && age < 4500) return;
     }
 
     if (_isOfferer(remoteUserId)) {
       await _startOffer(remoteUserId, force: pc != null);
     } else {
       final last = _lastHelloAt[remoteUserId] ?? 0;
-      if (DateTime.now().millisecondsSinceEpoch - last < 3000) return;
+      if (DateTime.now().millisecondsSinceEpoch - last < 1500) return;
       _lastHelloAt[remoteUserId] = DateTime.now().millisecondsSinceEpoch;
       await _sendSignal(remoteUserId, {
         'type': 'hello',
@@ -1120,16 +1181,22 @@ class MediaStreamService extends ChangeNotifier {
     _offerInFlight.add(remoteUserId);
     try {
       var pc = _peers[remoteUserId];
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final since = _peerConnectingSince[remoteUserId] ?? 0;
+      final age = since > 0 ? (now - since) : 0;
+      final state = getPeerState(remoteUserId);
+
       if (!force && pc != null && pc.signalingState != RTCSignalingState.RTCSignalingStateClosed) {
-        final state = getPeerState(remoteUserId);
-        final age = DateTime.now().millisecondsSinceEpoch - (_peerConnectingSince[remoteUserId] ?? 0);
         if (state == 'connected') return;
         if (pc.signalingState == RTCSignalingState.RTCSignalingStateHaveLocalOffer && age < 4000) {
           return;
         }
       }
 
-      if (pc == null || pc.signalingState == RTCSignalingState.RTCSignalingStateClosed) {
+      if (pc == null ||
+          pc.signalingState == RTCSignalingState.RTCSignalingStateClosed ||
+          state == 'failed' ||
+          (force && pc.signalingState != RTCSignalingState.RTCSignalingStateStable)) {
         _creatingPeer.add(remoteUserId);
         try {
           pc = await _createPeerConnection(remoteUserId, asOfferer: true);
@@ -1137,12 +1204,16 @@ class MediaStreamService extends ChangeNotifier {
         } finally {
           _creatingPeer.remove(remoteUserId);
         }
+      } else {
+        _peerConnectingSince[remoteUserId] = now;
       }
 
       if (!_currentCallId.startsWith('live_')) {
         await ensureLocalAudio();
       }
       await _attachLocalTracks(pc);
+      final oid = _newSid();
+      _localOfferId[remoteUserId] = oid;
       final constraints = <String, dynamic>{
         'offerToReceiveAudio': true,
         'offerToReceiveVideo': true,
@@ -1157,6 +1228,7 @@ class MediaStreamService extends ChangeNotifier {
         'type': 'offer',
         'sdp': {'type': offer.type ?? 'offer', 'sdp': offer.sdp ?? ''},
         'sid': _localSid[remoteUserId] ?? '',
+        'oid': oid,
         'seq': DateTime.now().millisecondsSinceEpoch,
       });
       notifyListeners();
@@ -1198,13 +1270,13 @@ class MediaStreamService extends ChangeNotifier {
     } else if (type == 'candidates') {
       body = jsonEncode(signal['candidates'] ?? []);
     } else if (type == 'hello') {
-      body = '${signal['rsid'] ?? ''}:${DateTime.now().millisecondsSinceEpoch ~/ 2000}';
+      body = '${signal['rsid'] ?? ''}:${signal['renegotiate'] == true ? 'r' : 'h'}:${DateTime.now().millisecondsSinceEpoch ~/ 1200}';
     } else {
       final rawSdp = signal['sdp'];
       body = rawSdp is Map ? (rawSdp['sdp']?.toString() ?? '') : (rawSdp?.toString() ?? '');
     }
 
-    final sigKey = '$fromUserId:$type:${signal['sid'] ?? ''}:${signal['seq'] ?? ''}:$body';
+    final sigKey = '$fromUserId:$type:${signal['sid'] ?? ''}:${signal['oid'] ?? ''}:${signal['seq'] ?? ''}:$body';
     if (_seenSignals.contains(sigKey)) return;
     _seenSignals.add(sigKey);
     if (_seenSignals.length > 800) {
@@ -1215,11 +1287,27 @@ class MediaStreamService extends ChangeNotifier {
       if (type == 'hello') {
         if (!_isOfferer(fromUserId)) return;
         if (callId.isNotEmpty) _currentCallId = callId;
+        if (_offerInFlight.contains(fromUserId)) return;
+
         final pc = _peers[fromUserId];
         final state = getPeerState(fromUserId);
         final rsid = signal['rsid']?.toString() ?? '';
-        if (pc != null && state == 'connected' && rsid.isNotEmpty && rsid == _localSid[fromUserId]) {
+        final renegotiate = signal['renegotiate'] == true;
+        final since = _peerConnectingSince[fromUserId] ?? 0;
+        final age = since > 0 ? (DateTime.now().millisecondsSinceEpoch - since) : 0;
+
+        if (!renegotiate && pc != null && state == 'connected' && rsid.isNotEmpty && rsid == _localSid[fromUserId]) {
           return;
+        }
+        // Prevent simultaneous-join race: do not clobber an offer we just sent (< 3.5s ago)
+        if (!renegotiate &&
+            pc != null &&
+            pc.signalingState == RTCSignalingState.RTCSignalingStateHaveLocalOffer &&
+            age < 3500) {
+          return;
+        }
+        if (!renegotiate && rsid.isEmpty && _remoteSid.containsKey(fromUserId)) {
+          await closePeer(fromUserId);
         }
         await _startOffer(fromUserId, force: true);
         return;
@@ -1263,6 +1351,7 @@ class MediaStreamService extends ChangeNotifier {
           'sdp': {'type': answer.type ?? 'answer', 'sdp': answer.sdp ?? ''},
           'sid': _localSid[fromUserId] ?? '',
           'tsid': rsid,
+          'toid': signal['oid']?.toString() ?? '',
         });
         notifyListeners();
         return;
@@ -1273,6 +1362,9 @@ class MediaStreamService extends ChangeNotifier {
         if (pc == null || pc.signalingState != RTCSignalingState.RTCSignalingStateHaveLocalOffer) return;
         final tsid = signal['tsid']?.toString() ?? '';
         if (tsid.isNotEmpty && tsid != _localSid[fromUserId]) return;
+        final toid = signal['toid']?.toString() ?? '';
+        final expectedOid = _localOfferId[fromUserId];
+        if (toid.isNotEmpty && expectedOid != null && toid != expectedOid) return;
 
         final rsid = (signal['sid']?.toString().isNotEmpty == true) ? signal['sid'].toString() : 'legacy';
         final rawSdp = signal['sdp'];
@@ -1336,7 +1428,9 @@ class MediaStreamService extends ChangeNotifier {
   Future<void> closePeer(String userId) async {
     final pc = _peers.remove(userId);
     _localSid.remove(userId);
+    _localOfferId.remove(userId);
     _remoteSid.remove(userId);
+    _lastHelloAt.remove(userId);
     _peerStates.remove(userId);
     _peerConnectingSince.remove(userId);
     _remoteHasVideoTrack.remove(userId);

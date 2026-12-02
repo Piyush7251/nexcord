@@ -24,8 +24,8 @@ android {
         applicationId = "ai.nexconn.nexcord_flutter"
         minSdkVersion = 24
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.1.1"
+        versionCode = 4
+        versionName = "1.1.2"
         multiDexEnabled = true
     }
 
